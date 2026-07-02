@@ -6,23 +6,20 @@ import { lookupPostcodeWithRetry } from "./postcodeLookup";
 import { SqliteIngestRepository } from "./repository";
 import { transformForm, TransformError } from "./transform";
 
-export type IngestResult = {
-  httpStatus: number;
-  body: {
-    status:
-      | "created"
-      | "duplicate"
-      | "conflict"
-      | "validation_failed"
-      | "geocoding_failed"
-      | "transform_failed"
-      | "attempt_not_found"
-      | "stored_payload_invalid";
-    applicationReference?: string;
-    formId?: number;
-    retryable?: boolean;
-    message: string;
-  };
+export type IngestOutcome = {
+  status:
+    | "created"
+    | "duplicate"
+    | "conflict"
+    | "validation_failed"
+    | "geocoding_failed"
+    | "transform_failed"
+    | "attempt_not_found"
+    | "stored_payload_invalid";
+  applicationReference?: string;
+  formId?: number;
+  retryable?: boolean;
+  message: string;
 };
 
 export type IngestServiceDependencies = {
@@ -43,15 +40,20 @@ const extractStringField = (payload: unknown, field: string): string | undefined
 const formatZodError = (error: ZodError): string =>
   error.issues.map((issue) => `${issue.path.join(".") || "payload"}: ${issue.message}`).join("; ");
 
-const isSqliteUniqueConstraintError = (error: unknown): boolean =>
-  error instanceof Error &&
-  "code" in error &&
-  (error as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE";
-
 export class IngestService {
   public constructor(private readonly dependencies: IngestServiceDependencies) {}
 
-  public async ingest(payload: unknown): Promise<IngestResult> {
+  private markAttemptBestEffort(...args: Parameters<SqliteIngestRepository["markAttempt"]>): void {
+    try {
+      this.dependencies.repository.markAttempt(...args);
+    } catch (error) {
+      // Keep the already-known ingest outcome
+      // production code would log/metric this audit update failure.
+      console.warn({ error }, "Failed to update ingest attempt status");
+    }
+  }
+
+  public async ingest(payload: unknown): Promise<IngestOutcome> {
     const payloadHash = hashPayload(payload);
     const rawPayloadJson = stablePayloadJson(payload);
     const applicationReferenceFromPayload = extractStringField(payload, "application_reference");
@@ -69,19 +71,16 @@ export class IngestService {
     // Step 2: validate the provider contract.
     const parsed = ingestedFormSchema.safeParse(payload);
     if (!parsed.success) {
-      this.dependencies.repository.markAttempt(attemptId, "validation_failed", {
+      this.markAttemptBestEffort(attemptId, "validation_failed", {
         errorCode: "invalid_provider_payload",
         errorMessage: formatZodError(parsed.error),
       });
 
       return {
-        httpStatus: 422,
-        body: {
-          status: "validation_failed",
-          applicationReference: applicationReferenceFromPayload,
-          retryable: false,
-          message: "Payload does not match the agreed provider schema.",
-        },
+        status: "validation_failed",
+        applicationReference: applicationReferenceFromPayload,
+        retryable: false,
+        message: "Payload does not match the agreed provider schema.",
       };
     }
 
@@ -93,35 +92,29 @@ export class IngestService {
     );
     if (existingForm) {
       if (existingForm.payloadHash === payloadHash) {
-        this.dependencies.repository.markAttempt(attemptId, "ready_for_form_bot");
+        this.markAttemptBestEffort(attemptId, "ready_for_form_bot");
 
         return {
-          httpStatus: 200,
-          body: {
-            status: "duplicate",
-            applicationReference: form.application_reference,
-            formId: existingForm.id,
-            retryable: false,
-            message: "Form was already ingested; no duplicate FORM-BOT work was created.",
-          },
+          status: "duplicate",
+          applicationReference: form.application_reference,
+          formId: existingForm.id,
+          retryable: false,
+          message: "Form was already ingested; no duplicate FORM-BOT work was created.",
         };
       }
 
       // Treat changed data for a ready application as a conflict.
-      this.dependencies.repository.markAttempt(attemptId, "transform_failed", {
+      this.markAttemptBestEffort(attemptId, "transform_failed", {
         errorCode: "duplicate_application_reference_conflict",
         errorMessage: "A different payload already exists for this application_reference.",
       });
 
       return {
-        httpStatus: 409,
-        body: {
-          status: "conflict",
-          applicationReference: form.application_reference,
-          formId: existingForm.id,
-          retryable: false,
-          message: "A different payload already exists for this application reference.",
-        },
+        status: "conflict",
+        applicationReference: form.application_reference,
+        formId: existingForm.id,
+        retryable: false,
+        message: "A different payload already exists for this application reference.",
       };
     }
 
@@ -135,21 +128,18 @@ export class IngestService {
     } catch (error) {
       const retryable = isRetryablePostcodeLookupFailure(error);
 
-      this.dependencies.repository.markAttempt(attemptId, "geocoding_failed", {
+      this.markAttemptBestEffort(attemptId, "geocoding_failed", {
         errorCode: "postcode_lookup_failed",
         errorMessage: error instanceof Error ? error.message : "Unknown postcode lookup failure",
       });
 
       return {
-        httpStatus: retryable ? 503 : 422,
-        body: {
-          status: "geocoding_failed",
-          applicationReference: form.application_reference,
-          retryable,
-          message: retryable
-            ? "Postcode lookup failed; the form can be retried later."
-            : "Postcode lookup failed with a non-retryable provider response.",
-        },
+        status: "geocoding_failed",
+        applicationReference: form.application_reference,
+        retryable,
+        message: retryable
+          ? "Postcode lookup failed; the form can be retried later."
+          : "Postcode lookup failed with a non-retryable provider response.",
       };
     }
 
@@ -158,7 +148,7 @@ export class IngestService {
     try {
       transformedForm = transformForm(form, coordinates);
     } catch (error) {
-      this.dependencies.repository.markAttempt(attemptId, "transform_failed", {
+      this.markAttemptBestEffort(attemptId, "transform_failed", {
         errorCode: "transform_failed",
         errorMessage:
           error instanceof TransformError || error instanceof Error
@@ -167,87 +157,64 @@ export class IngestService {
       });
 
       return {
-        httpStatus: 422,
-        body: {
-          status: "transform_failed",
-          applicationReference: form.application_reference,
-          retryable: false,
-          message: "Payload was valid but could not be transformed into the FORM-BOT schema.",
-        },
+        status: "transform_failed",
+        applicationReference: form.application_reference,
+        retryable: false,
+        message: "Payload was valid but could not be transformed into the FORM-BOT schema.",
       };
     }
 
-    try {
-      // Step 6: commit the ready form and email notification work together so the email cannot be lost.
-      const savedForm = this.dependencies.repository.saveReadyFormAndQueueNotification({
-        attemptId,
-        payloadHash,
-        form: transformedForm,
-      });
+    // Step 6: commit the ready form and email notification work together so the email cannot be lost.
+    const saveResult = this.dependencies.repository.saveReadyFormAndQueueNotification({
+      attemptId,
+      payloadHash,
+      form: transformedForm,
+    });
+
+    if (saveResult.status === "created") {
+      return {
+        status: "created",
+        applicationReference: form.application_reference,
+        formId: saveResult.formId,
+        retryable: false,
+        message: "Form was ingested and queued for notification.",
+      };
+    }
+
+    if (saveResult.status === "duplicate") {
+      this.markAttemptBestEffort(attemptId, "ready_for_form_bot");
 
       return {
-        httpStatus: 201,
-        body: {
-          status: "created",
-          applicationReference: form.application_reference,
-          formId: savedForm.id,
-          retryable: false,
-          message: "Form was ingested and queued for notification.",
-        },
+        status: "duplicate",
+        applicationReference: form.application_reference,
+        formId: saveResult.formId,
+        retryable: false,
+        message: "Form was already ingested by a concurrent request.",
       };
-    } catch (error) {
-      // A concurrent request may insert the form after our pre-check; re-read before deciding whether this is a duplicate or a real conflict.
-      const racedExistingForm = this.dependencies.repository.findTransformedByApplicationReference(
-        form.application_reference,
-      );
-
-      if (racedExistingForm?.payloadHash === payloadHash) {
-        this.dependencies.repository.markAttempt(attemptId, "ready_for_form_bot");
-
-        return {
-          httpStatus: 200,
-          body: {
-            status: "duplicate",
-            applicationReference: form.application_reference,
-            formId: racedExistingForm.id,
-            retryable: false,
-            message: "Form was already ingested by a concurrent request.",
-          },
-        };
-      }
-
-      if (isSqliteUniqueConstraintError(error)) {
-        this.dependencies.repository.markAttempt(attemptId, "transform_failed", {
-          errorCode: "unique_constraint_conflict",
-          errorMessage: "The transformed form conflicts with an existing ready form.",
-        });
-
-        return {
-          httpStatus: 409,
-          body: {
-            status: "conflict",
-            applicationReference: form.application_reference,
-            retryable: false,
-            message: "The transformed form conflicts with an existing ready form.",
-          },
-        };
-      }
-
-      throw error;
     }
+
+    this.markAttemptBestEffort(attemptId, "transform_failed", {
+      errorCode: "unique_constraint_conflict",
+      errorMessage: "The transformed form conflicts with an existing ready form.",
+    });
+
+    return {
+      status: "conflict",
+      applicationReference: form.application_reference,
+      formId: saveResult.formId,
+      retryable: false,
+      message: "The transformed form conflicts with an existing ready form.",
+    };
   }
 
-  public async replayAttempt(attemptId: number): Promise<IngestResult> {
+  public async replayAttempt(attemptId: number): Promise<IngestOutcome> {
     const attempt = this.dependencies.repository.findAttemptById(attemptId);
 
     if (!attempt) {
       return {
-        httpStatus: 404,
-        body: {
-          status: "attempt_not_found",
-          retryable: false,
-          message: "Stored ingest attempt was not found.",
-        },
+        status: "attempt_not_found",
+        retryable: false,
+        message: "Stored ingest attempt was not found.",
       };
     }
 
@@ -257,13 +224,10 @@ export class IngestService {
       payload = JSON.parse(attempt.rawPayloadJson);
     } catch {
       return {
-        httpStatus: 422,
-        body: {
-          status: "stored_payload_invalid",
-          applicationReference: attempt.applicationReference ?? undefined,
-          retryable: false,
-          message: "Stored ingest attempt payload is not valid JSON and cannot be replayed.",
-        },
+        status: "stored_payload_invalid",
+        applicationReference: attempt.applicationReference ?? undefined,
+        retryable: false,
+        message: "Stored ingest attempt payload is not valid JSON and cannot be replayed.",
       };
     }
 

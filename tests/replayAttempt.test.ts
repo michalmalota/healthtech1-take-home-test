@@ -49,12 +49,9 @@ describe("IngestService.replayAttempt", () => {
     const result = await service.replayAttempt(attemptId);
 
     expect(result).toMatchObject({
-      httpStatus: 201,
-      body: {
-        status: "created",
-        applicationReference: personOne.application_reference,
-        retryable: false,
-      },
+      status: "created",
+      applicationReference: personOne.application_reference,
+      retryable: false,
     });
     expect(getCount(db, "transformed_forms")).toBe(1);
     expect(getCount(db, "email_outbox")).toBe(1);
@@ -77,14 +74,11 @@ describe("IngestService.replayAttempt", () => {
     const firstReplay = await service.replayAttempt(failedAttemptId);
     const secondReplay = await service.replayAttempt(failedAttemptId);
 
-    expect(firstReplay.body.status).toBe("created");
+    expect(firstReplay.status).toBe("created");
     expect(secondReplay).toMatchObject({
-      httpStatus: 200,
-      body: {
-        status: "duplicate",
-        applicationReference: personOne.application_reference,
-        formId: firstReplay.body.formId,
-      },
+      status: "duplicate",
+      applicationReference: personOne.application_reference,
+      formId: firstReplay.formId,
     });
     expect(getCount(db, "transformed_forms")).toBe(1);
     expect(getCount(db, "email_outbox")).toBe(1);
@@ -99,12 +93,9 @@ describe("IngestService.replayAttempt", () => {
     const result = await service.replayAttempt(999);
 
     expect(result).toEqual({
-      httpStatus: 404,
-      body: {
-        status: "attempt_not_found",
-        retryable: false,
-        message: "Stored ingest attempt was not found.",
-      },
+      status: "attempt_not_found",
+      retryable: false,
+      message: "Stored ingest attempt was not found.",
     });
 
     db.close();
@@ -124,13 +115,10 @@ describe("IngestService.replayAttempt", () => {
     const result = await service.replayAttempt(attemptId);
 
     expect(result).toEqual({
-      httpStatus: 422,
-      body: {
-        status: "stored_payload_invalid",
-        applicationReference: "GRU-BAD-PAYLOAD",
-        retryable: false,
-        message: "Stored ingest attempt payload is not valid JSON and cannot be replayed.",
-      },
+      status: "stored_payload_invalid",
+      applicationReference: "GRU-BAD-PAYLOAD",
+      retryable: false,
+      message: "Stored ingest attempt payload is not valid JSON and cannot be replayed.",
     });
 
     db.close();
