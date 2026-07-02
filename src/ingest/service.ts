@@ -53,6 +53,34 @@ export class IngestService {
     }
   }
 
+  private duplicateOutcome(
+    applicationReference: string,
+    formId: number,
+    message: string,
+  ): IngestOutcome {
+    return {
+      status: "duplicate",
+      applicationReference,
+      formId,
+      retryable: false,
+      message,
+    };
+  }
+
+  private conflictOutcome(
+    applicationReference: string,
+    message: string,
+    formId?: number,
+  ): IngestOutcome {
+    return {
+      status: "conflict",
+      applicationReference,
+      formId,
+      retryable: false,
+      message,
+    };
+  }
+
   public async ingest(payload: unknown): Promise<IngestOutcome> {
     const payloadHash = hashPayload(payload);
     const rawPayloadJson = stablePayloadJson(payload);
@@ -94,13 +122,11 @@ export class IngestService {
       if (existingForm.payloadHash === payloadHash) {
         this.markAttemptBestEffort(attemptId, "ready_for_form_bot");
 
-        return {
-          status: "duplicate",
-          applicationReference: form.application_reference,
-          formId: existingForm.id,
-          retryable: false,
-          message: "Form was already ingested; no duplicate FORM-BOT work was created.",
-        };
+        return this.duplicateOutcome(
+          form.application_reference,
+          existingForm.id,
+          "Form was already ingested; no duplicate FORM-BOT work was created.",
+        );
       }
 
       // Treat changed data for a ready application as a conflict.
@@ -109,13 +135,11 @@ export class IngestService {
         errorMessage: "A different payload already exists for this application_reference.",
       });
 
-      return {
-        status: "conflict",
-        applicationReference: form.application_reference,
-        formId: existingForm.id,
-        retryable: false,
-        message: "A different payload already exists for this application reference.",
-      };
+      return this.conflictOutcome(
+        form.application_reference,
+        "A different payload already exists for this application reference.",
+        existingForm.id,
+      );
     }
 
     // Step 4: enrich the form with postcode coordinates, retrying transient provider failures.
@@ -184,13 +208,11 @@ export class IngestService {
     if (saveResult.status === "duplicate") {
       this.markAttemptBestEffort(attemptId, "ready_for_form_bot");
 
-      return {
-        status: "duplicate",
-        applicationReference: form.application_reference,
-        formId: saveResult.formId,
-        retryable: false,
-        message: "Form was already ingested by a concurrent request.",
-      };
+      return this.duplicateOutcome(
+        form.application_reference,
+        saveResult.formId,
+        "Form was already ingested by a concurrent request.",
+      );
     }
 
     this.markAttemptBestEffort(attemptId, "transform_failed", {
@@ -198,13 +220,11 @@ export class IngestService {
       errorMessage: "The transformed form conflicts with an existing ready form.",
     });
 
-    return {
-      status: "conflict",
-      applicationReference: form.application_reference,
-      formId: saveResult.formId,
-      retryable: false,
-      message: "The transformed form conflicts with an existing ready form.",
-    };
+    return this.conflictOutcome(
+      form.application_reference,
+      "The transformed form conflicts with an existing ready form.",
+      saveResult.formId,
+    );
   }
 
   public async replayAttempt(attemptId: number): Promise<IngestOutcome> {
