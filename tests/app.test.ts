@@ -67,6 +67,34 @@ const createSuccessGeocoder = () => {
   };
 };
 
+const createBarrierGeocoder = (releaseAfterCalls: number) => {
+  let callCount = 0;
+  let releaseBarrier: () => void = () => {};
+  const barrier = new Promise<void>((resolve) => {
+    releaseBarrier = resolve;
+  });
+
+  const lookupPostcode = jest.fn(async (_postcode: string): Promise<Coordinates> => {
+    callCount += 1;
+
+    if (callCount === releaseAfterCalls) {
+      releaseBarrier();
+    }
+
+    await barrier;
+
+    return {
+      longitude: -0.01,
+      latitude: 51.54,
+    };
+  });
+
+  return {
+    geocoder: { lookupPostcode } satisfies Geocoder,
+    lookupPostcode,
+  };
+};
+
 describe("POST /ingest", () => {
   it("creates a transformed form and pending email notification for a valid payload", async () => {
     const db = createDatabase(":memory:");
@@ -136,6 +164,56 @@ describe("POST /ingest", () => {
       formId: firstResponse.body.formId,
     });
     expect(lookupPostcode).toHaveBeenCalledTimes(1);
+    expect(getCount(db, "ingest_attempts")).toBe(2);
+    expect(getCount(db, "transformed_forms")).toBe(1);
+    expect(getCount(db, "email_outbox")).toBe(1);
+
+    db.close();
+  });
+
+  it("keeps concurrent exact duplicates idempotent", async () => {
+    const db = createDatabase(":memory:");
+    const { geocoder, lookupPostcode } = createBarrierGeocoder(2);
+    const app = createApp({ db, geocoder });
+
+    const responses = await Promise.all([
+      request(app).post("/ingest").send(personOne),
+      request(app).post("/ingest").send(personOne),
+    ]);
+    const statuses = responses.map((response) => response.status).sort();
+
+    expect(statuses).toEqual([200, 201]);
+    expect(responses.map((response) => response.body.status).sort()).toEqual([
+      "created",
+      "duplicate",
+    ]);
+    expect(lookupPostcode).toHaveBeenCalledTimes(2);
+    expect(getCount(db, "ingest_attempts")).toBe(2);
+    expect(getCount(db, "transformed_forms")).toBe(1);
+    expect(getCount(db, "email_outbox")).toBe(1);
+
+    db.close();
+  });
+
+  it("returns one created response and one conflict for concurrent changed payloads", async () => {
+    const db = createDatabase(":memory:");
+    const { geocoder, lookupPostcode } = createBarrierGeocoder(2);
+    const app = createApp({ db, geocoder });
+
+    const responses = await Promise.all([
+      request(app).post("/ingest").send(personOne),
+      request(app)
+        .post("/ingest")
+        .send({ ...personOne, email: "changed@example.com" }),
+    ]);
+    const statuses = responses.map((response) => response.status).sort();
+
+    expect(statuses).toEqual([201, 409]);
+    expect(responses.map((response) => response.body.status).sort()).toEqual([
+      "conflict",
+      "created",
+    ]);
+    expect(lookupPostcode).toHaveBeenCalledTimes(2);
     expect(getCount(db, "ingest_attempts")).toBe(2);
     expect(getCount(db, "transformed_forms")).toBe(1);
     expect(getCount(db, "email_outbox")).toBe(1);

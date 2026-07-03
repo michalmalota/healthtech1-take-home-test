@@ -3,11 +3,34 @@ import type { SqliteDatabase } from "./db/database";
 import { createDatabase } from "./db/database";
 import { idealPostcodesGeocoder, type Geocoder } from "./ingest/geocoder";
 import { SqliteIngestRepository } from "./ingest/repository";
-import { IngestService } from "./ingest/service";
+import { IngestService, type IngestOutcome } from "./ingest/service";
 
 type CreateAppOptions = {
   db?: SqliteDatabase;
   geocoder?: Geocoder;
+};
+
+const getHttpStatusForIngestOutcome = (outcome: IngestOutcome): number => {
+  switch (outcome.status) {
+    case "created":
+      return 201;
+    case "duplicate":
+      return 200;
+    case "conflict":
+      return 409;
+    case "validation_failed":
+    case "transform_failed":
+    case "stored_payload_invalid":
+      return 422;
+    case "geocoding_failed":
+      return outcome.retryable ? 503 : 422;
+    case "attempt_not_found":
+      return 404;
+  }
+};
+
+const sendIngestOutcome = (res: Response, outcome: IngestOutcome): void => {
+  res.status(getHttpStatusForIngestOutcome(outcome)).json(outcome);
 };
 
 export const createApp = (options: CreateAppOptions = {}) => {
@@ -23,8 +46,8 @@ export const createApp = (options: CreateAppOptions = {}) => {
 
   app.post("/ingest", async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const result = await ingestService.ingest(req.body);
-      res.status(result.httpStatus).json(result.body);
+      const outcome = await ingestService.ingest(req.body);
+      sendIngestOutcome(res, outcome);
     } catch (error) {
       next(error);
     }
@@ -43,8 +66,8 @@ export const createApp = (options: CreateAppOptions = {}) => {
         return;
       }
 
-      const result = await ingestService.replayAttempt(attemptId);
-      res.status(result.httpStatus).json(result.body);
+      const outcome = await ingestService.replayAttempt(attemptId);
+      sendIngestOutcome(res, outcome);
     } catch (error) {
       next(error);
     }

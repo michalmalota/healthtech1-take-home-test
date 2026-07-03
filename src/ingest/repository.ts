@@ -42,9 +42,19 @@ export type SaveReadyFormInput = {
   form: TransformedFormSchema;
 };
 
-export type SavedReadyForm = {
-  id: number;
-};
+export type SaveReadyFormResult =
+  | {
+      status: "created";
+      formId: number;
+    }
+  | {
+      status: "duplicate";
+      formId: number;
+    }
+  | {
+      status: "conflict";
+      formId?: number;
+    };
 
 export type EmailOutboxRow = {
   id: number;
@@ -57,6 +67,11 @@ export type EmailOutboxRow = {
   attemptCount: number;
   lastError: string | null;
 };
+
+const isSqliteUniqueConstraintError = (error: unknown): boolean =>
+  error instanceof Error &&
+  "code" in error &&
+  (error as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE";
 
 export class SqliteIngestRepository {
   public constructor(private readonly db: SqliteDatabase) {}
@@ -141,7 +156,7 @@ export class SqliteIngestRepository {
     return row;
   }
 
-  public saveReadyFormAndQueueNotification(input: SaveReadyFormInput): SavedReadyForm {
+  public saveReadyFormAndQueueNotification(input: SaveReadyFormInput): SaveReadyFormResult {
     const save = this.db.transaction(() => {
       const transformedForm = this.db
         .prepare(
@@ -189,10 +204,35 @@ export class SqliteIngestRepository {
 
       this.markAttempt(input.attemptId, "ready_for_form_bot");
 
-      return { id: transformedFormId };
+      return { status: "created" as const, formId: transformedFormId };
     });
 
-    return save();
+    try {
+      return save();
+    } catch (error) {
+      if (!isSqliteUniqueConstraintError(error)) {
+        throw error;
+      }
+
+      let existingForm: ExistingTransformedForm | undefined;
+      try {
+        existingForm = this.findTransformedByApplicationReference(input.form.applicationReference);
+      } catch {
+        existingForm = undefined;
+      }
+
+      if (existingForm?.payloadHash === input.payloadHash) {
+        return {
+          status: "duplicate",
+          formId: existingForm.id,
+        };
+      }
+
+      return {
+        status: "conflict",
+        formId: existingForm?.id,
+      };
+    }
   }
 
   public findRetryableEmailOutboxRows(limit: number): EmailOutboxRow[] {
